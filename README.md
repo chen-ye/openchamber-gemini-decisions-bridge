@@ -11,7 +11,9 @@ Runs a local HTTP bridge on `127.0.0.1:4006` that connects OpenChamber, OpenCode
 
 ### 2. Configure authentication
 
-Configure credentials via environment variables or `~/.config/openchamber/gemini-decisions-bridge.json` (config file values take precedence when set; override the file path with `BRIDGE_CONFIG_PATH`).
+Configure credentials in the **Connect → Authentication & Config** panel card (writes `~/.config/openchamber/gemini-decisions-bridge.json` with `0600` permissions), via environment variables, or by editing `~/.config/openchamber/gemini-decisions-bridge.json` directly (config file values take precedence when set; override the file path with `BRIDGE_CONFIG_PATH`).
+
+If an OAuth refresh token is found without `oauthClientId` (`GOOGLE_CLIENT_ID`), the bridge flags the issue proactively in `GET /health` (`auth.warning`), Work Status, the panel header banner, and the Extensions card (`needsConfiguration`) before the access token expires.
 
 #### Option 1: Google OAuth (`~/.local/share/opencode/auth.json`)
 
@@ -62,10 +64,10 @@ Or with an API key:
 
 ### Gemini Decisions panel
 
-- **Header**: Displays the auth status badge (`OAuth`, `API Key`, or `No Auth`), **Test** (runs a quick probe), and **Refresh**.
+- **Header**: Displays the auth status badge (`OAuth`, `API Key`, or `No Auth`), **Test** (runs a quick probe), and **Refresh**, plus an actionable banner whenever credentials or `oauthClientId` are missing.
 - **Playground tab**: Choose a preset scenario (**Multi-question triage**, **Agent model routing**, **Permission safety gate**) or edit the shared input context and `questions` JSON (`noul`, `choice`, `score`), then click **Evaluate** to view probability bars, winners, latency, and input token counts.
-- **Status tab**: Inspect Local Proxy, Model, Requests, Avg Latency, Input Tokens, Project, Auth Source, and up to 20 **Recent Decisions** traces (or click **Run Probe**).
-- **Connect tab**: Copy ready-to-use snippets (**Copy URL** / **Copy JSON**) for OpenChamber Classification, OpenCode, and the Google Decisions API.
+- **Status tab**: Inspect Local Proxy, Model, Requests, Avg Latency, Input Tokens, Project, Token Refresh readiness, Token Expiry, Auth Source, and up to 20 **Recent Decisions** traces (or click **Run Probe**).
+- **Connect tab**: Configure **Google OAuth** (`oauthClientId`, `oauthClientSecret`, `projectId`, `oauthTokenPath`) or **Gemini API Key** (`apiKey`) plus model/upstream overrides (**Save** / **Save & Test**), and copy ready-to-use snippets (**Copy URL** / **Copy JSON**) for OpenChamber Classification, OpenCode, and the Google Decisions API.
 
 ### Work Status panel
 
@@ -75,7 +77,7 @@ The **Gemini Decisions** section in Work Status shows:
 - **Model** (`gemini-decision-1`)
 - **Decisions** (ok/error counts)
 - **Latency** sparkline and average milliseconds (after 2+ requests)
-- Auth source, latest decision summary or error, and a **Test** button
+- Auth source, proactive OAuth/credential warnings, latest decision summary or error, and a **Test** button
 
 ### Endpoints (`127.0.0.1:4006`)
 

@@ -1,7 +1,212 @@
 // service/server.ts
 import http from "node:http";
-import { URL } from "node:url";
-
+import { URL as URL2 } from "node:url";
+// node_modules/@openchamber/sdk/dist/scrollbar-style.js
+var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
+var GUEST_SCROLLBAR_CSS = `
+:root {
+  /* Quiet at rest like the app's own thumbs; hover gives a clear grab target. */
+  --oc-scrollbar-thumb: color-mix(in srgb, var(--oc-muted, currentColor) 18%, transparent);
+  --oc-scrollbar-thumb-hover: color-mix(in srgb, var(--oc-muted, currentColor) 36%, transparent);
+  scrollbar-gutter: stable;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+:hover, [${GUEST_SCROLLING_ATTRIBUTE}] {
+  scrollbar-color: var(--oc-scrollbar-thumb) transparent;
+}
+/* Chromium's standard scrollbar properties otherwise override its pseudo-elements. */
+@supports selector(::-webkit-scrollbar) {
+  *, :hover, [${GUEST_SCROLLING_ATTRIBUTE}] { scrollbar-width: auto; scrollbar-color: auto; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; background: transparent; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: transparent;
+    border-radius: 999px;
+    min-width: 24px;
+    min-height: 24px;
+  }
+  :hover::-webkit-scrollbar-thumb, [${GUEST_SCROLLING_ATTRIBUTE}]::-webkit-scrollbar-thumb { background: var(--oc-scrollbar-thumb); }
+  ::-webkit-scrollbar-thumb:hover { background: var(--oc-scrollbar-thumb-hover); }
+  ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+}
+@media (forced-colors: active) {
+  *, :hover, [${GUEST_SCROLLING_ATTRIBUTE}] { scrollbar-color: auto; }
+  ::-webkit-scrollbar-thumb, ::-webkit-scrollbar-thumb:hover { background: CanvasText; }
+}
+`;
+function installGuestScrollbarActivity(doc) {
+  const root = doc.documentElement;
+  if (root.hasAttribute("data-oc-scrollbar-activity"))
+    return;
+  root.setAttribute("data-oc-scrollbar-activity", "");
+  const timers = new WeakMap;
+  doc.addEventListener("scroll", (event) => {
+    const target = event.target === doc ? root : event.target;
+    if (!(target instanceof Element))
+      return;
+    if (!target.hasAttribute("data-oc-scrolling"))
+      target.setAttribute("data-oc-scrolling", "");
+    const pending = timers.get(target);
+    if (pending !== undefined)
+      clearTimeout(pending);
+    timers.set(target, setTimeout(() => {
+      timers.delete(target);
+      target.removeAttribute("data-oc-scrolling");
+    }, 1000));
+  }, { capture: true, passive: true });
+}
+var GUEST_SCROLLBAR_SCRIPT = `(${installGuestScrollbarActivity.toString()})(document);`;
+// node_modules/@openchamber/sdk/dist/manifest.js
+var TRACKER_URL_TOKENS = ["{id}", "{segment}", "{segments+}"];
+var TRACKER_URL_TOKEN_SET = new Set(TRACKER_URL_TOKENS);
+// node_modules/@openchamber/sdk/dist/session-events.js
+var GUEST_SESSION_EVENT_TYPES = [
+  "turn-finished",
+  "turn-failed",
+  "permission-asked",
+  "question-asked",
+  "turn-started",
+  "session-created",
+  "session-archived",
+  "session-deleted"
+];
+var SESSION_EVENTS_IDLE_MS = 10 * 60000;
+var EVENT_TYPES = new Set(GUEST_SESSION_EVENT_TYPES);
+// node_modules/@openchamber/sdk/dist/service-host.js
+var SERVICE_HOST_PATH = "/service/call";
+var OPENCHAMBER_HOST_CALLBACK_URL_ENV = "OPENCHAMBER_HOST_CALLBACK_URL";
+var SERVICE_HOST_TIMEOUT_MS = 30000;
+var SERVICE_SCHEDULE_IDLE_MS = 10 * 60000;
+var MENTIONS_IDLE_MS = 10 * 60000;
+class ServiceHostError extends Error {
+  code;
+  status;
+  constructor(message, code, status) {
+    super(message);
+    this.name = "ServiceHostError";
+    this.code = code;
+    this.status = status;
+  }
+}
+var createServiceHost = ({ env }) => {
+  const call = async (method, input) => {
+    const base = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV];
+    const token = env.OPENCHAMBER_SERVICE_TOKEN;
+    if (!base || !token)
+      throw new ServiceHostError("This service was not started by OpenChamber.", "HOST_UNAVAILABLE", 0);
+    let response;
+    try {
+      response = await fetch(`${base.replace(/\/+$/, "")}${SERVICE_HOST_PATH}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ method, input }),
+        signal: AbortSignal.timeout(SERVICE_HOST_TIMEOUT_MS)
+      });
+    } catch {
+      throw new ServiceHostError("OpenChamber did not answer.", "HOST_UNAVAILABLE", 0);
+    }
+    const body = await response.json().catch(() => null);
+    if (response.ok && body?.result !== undefined)
+      return body.result;
+    throw new ServiceHostError(body?.error?.message ?? `OpenChamber answered HTTP ${response.status}.`, body?.error?.code ?? "HOST_UNAVAILABLE", response.status);
+  };
+  return {
+    sessions: {
+      start: (input) => call("sessions.start", input),
+      send: (sessionId, prompt) => call("sessions.send", { sessionId, prompt }),
+      retry: (sessionId) => call("sessions.retry", { sessionId }),
+      status: (sessionId) => call("sessions.status", { sessionId }),
+      lastReply: (sessionId) => call("sessions.lastReply", { sessionId }),
+      stop: (sessionId) => call("sessions.stop", { sessionId }),
+      answerPermission: (sessionId, requestId, answer) => call("sessions.answerPermission", { sessionId, requestId, ...answer }),
+      answerForm: (sessionId, formId, values, message) => call("sessions.answerForm", { sessionId, formId, values, ...message === undefined ? {} : { message } })
+    },
+    setInstructions: (directory, text) => call("instructions.set", { directory, text }),
+    emit: (topic, data) => call("panels.emit", { topic, data }),
+    readSettings: () => call("settings.read", {}).then(({ settings }) => settings),
+    needsConfiguration: (message) => call("status.set", { needsConfiguration: message })
+  };
+};
+// node_modules/@openchamber/sdk/dist/file-editor.js
+var patternExpressions = new Map;
+// node_modules/@openchamber/sdk/dist/contract.js
+var GUEST_FILE_STAT_KINDS = ["file", "directory", "other", "missing"];
+var GUEST_GENERATE_LATE_KEEP_MS = 60 * 60000;
+var HOST_REQUEST_ERROR_CODES = [
+  "HOST_UNAVAILABLE",
+  "HOST_TIMEOUT",
+  "HOST_REJECTED",
+  "DISCONNECTED",
+  "DISABLED",
+  "BAD_PATH",
+  "NO_INTEGRATION",
+  "NO_SERVICE",
+  "SERVICE_FAILED",
+  "REQUEST_FAILED",
+  "RESPONSE_TOO_LARGE",
+  "NO_SESSION",
+  "SESSION_BUSY",
+  "NOT_GRANTED",
+  "NO_DIRECTORY",
+  "NOT_FOUND",
+  "FILE_TOO_LARGE",
+  "DENIED",
+  "NO_MODEL",
+  "MODEL_FAILED",
+  "UNSUPPORTED"
+];
+var SERVICE_STATUS_VALUES = ["stopped", "starting", "ready", "failed"];
+var hostRequestErrorCodeSet = new Set(HOST_REQUEST_ERROR_CODES);
+var serviceStatusSet = new Set(SERVICE_STATUS_VALUES);
+var fileStatKindSet = new Set(GUEST_FILE_STAT_KINDS);
+var HOST_PUSH_TYPES = new Set([
+  "workspace",
+  "shells",
+  "ready",
+  "directory",
+  "session",
+  "connection",
+  "settings",
+  "session-lifecycle",
+  "item",
+  "resolve",
+  "action",
+  "service-event",
+  "status-control-event",
+  "popover-closed",
+  "file-open",
+  "file-snapshot",
+  "file-saved",
+  "generate-late"
+]);
+// node_modules/@openchamber/sdk/dist/service-providers.js
+var BROWSER_CONTROL_ACTIONS = [
+  "browser.open",
+  "browser.snapshot",
+  "browser.click",
+  "browser.type",
+  "browser.select",
+  "browser.scroll",
+  "browser.back",
+  "browser.forward",
+  "browser.inspect",
+  "browser.capture",
+  "browser.resize",
+  "browser.close"
+];
+var BROWSER_PROVIDER_IDLE_MS = 10 * 60000;
+var CONTROL_ACTIONS = new Set(BROWSER_CONTROL_ACTIONS);
+var SOURCE_CONTROL_PROVIDER_IDLE_MS = 10 * 60000;
+var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 60000;
+var TRACKER_PROVIDER_IDLE_MS = 10 * 60000;
+var QUOTA_PROVIDER_IDLE_MS = 10 * 60000;
+// node_modules/@openchamber/sdk/dist/service-surface.js
+var SURFACE_CONTROLLERS = ["none", "agent", "user"];
+var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
 // service/auth.ts
 import fs from "node:fs";
 import os from "node:os";
@@ -10,6 +215,13 @@ var DEFAULT_UPSTREAM_BASE_URL = "https://generativelanguage.googleapis.com/v1bet
 var DEFAULT_MODEL = "gemini-decision-1";
 var DEFAULT_PROXY_PORT = 4006;
 var REFRESH_BUFFER_MS = 5 * 60 * 1000;
+
+class ConfigValidationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ConfigValidationError";
+  }
+}
 var memoryTokenCache = null;
 var refreshInFlight = null;
 function expandHomePath(inputPath, homeDir = os.homedir()) {
@@ -41,27 +253,100 @@ function parsePort(raw) {
   const parsed = Number.parseInt(raw, 10);
   return Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535 ? parsed : undefined;
 }
-function getBridgeConfig(env = process.env) {
-  const configFile = resolveConfigFilePath(env);
-  let fileConfig = {};
+function readRawConfigFile(configFile) {
   try {
     if (fs.existsSync(configFile)) {
       const parsed = JSON.parse(fs.readFileSync(configFile, "utf-8"));
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        fileConfig = parsed;
+        return { ...parsed };
       }
     }
   } catch (err) {
     console.warn("[gemini-decisions-bridge] Failed to parse config file:", err);
   }
+  return {};
+}
+function readTrimmedString(value) {
+  if (typeof value !== "string")
+    return;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+var STRING_CONFIG_KEYS = [
+  "upstreamBaseUrl",
+  "defaultModel",
+  "projectId",
+  "oauthClientId",
+  "oauthClientSecret",
+  "oauthTokenPath",
+  "apiKey"
+];
+var ALLOWED_CONFIG_KEYS = new Set(["proxyPort", ...STRING_CONFIG_KEYS]);
+function parseBridgeConfigUpdates(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ConfigValidationError("Configuration update body must be a JSON object.");
+  }
+  const obj = raw;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_CONFIG_KEYS.has(key)) {
+      throw new ConfigValidationError(`Unknown configuration field "${key}".`);
+    }
+  }
+  const result = {};
+  if ("proxyPort" in obj && obj.proxyPort !== undefined) {
+    if (obj.proxyPort === null) {
+      result.proxyPort = null;
+    } else if (typeof obj.proxyPort === "number" && Number.isInteger(obj.proxyPort) && obj.proxyPort >= 1 && obj.proxyPort <= 65535) {
+      result.proxyPort = obj.proxyPort;
+    } else {
+      throw new ConfigValidationError("proxyPort must be an integer between 1 and 65535, or null.");
+    }
+  }
+  for (const key of STRING_CONFIG_KEYS) {
+    if (!(key in obj) || obj[key] === undefined)
+      continue;
+    const val = obj[key];
+    if (val === null) {
+      result[key] = null;
+      continue;
+    }
+    if (typeof val !== "string") {
+      throw new ConfigValidationError(`${key} must be a string or null.`);
+    }
+    const trimmed = val.trim();
+    if (trimmed.length === 0) {
+      result[key] = null;
+      continue;
+    }
+    if (key === "upstreamBaseUrl") {
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(trimmed);
+      } catch {
+        throw new ConfigValidationError("upstreamBaseUrl must be a valid HTTP or HTTPS URL.");
+      }
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        throw new ConfigValidationError("upstreamBaseUrl must use http:// or https://.");
+      }
+      result[key] = trimmed.replace(/\/+$/, "");
+      continue;
+    }
+    result[key] = trimmed;
+  }
+  return result;
+}
+function getBridgeConfig(env = process.env) {
+  const configFile = resolveConfigFilePath(env);
+  const fileConfig = readRawConfigFile(configFile);
   const proxyPort = (typeof fileConfig.proxyPort === "number" && Number.isInteger(fileConfig.proxyPort) ? fileConfig.proxyPort : undefined) ?? parsePort(env.BRIDGE_PORT) ?? parsePort(env.GEMINI_DECISIONS_PROXY_PORT) ?? DEFAULT_PROXY_PORT;
-  const upstreamBaseUrl = (fileConfig.upstreamBaseUrl || env.GEMINI_DECISIONS_UPSTREAM_URL || DEFAULT_UPSTREAM_BASE_URL).replace(/\/+$/, "");
-  const defaultModel = fileConfig.defaultModel || env.GEMINI_DECISIONS_MODEL || DEFAULT_MODEL;
-  const projectId = fileConfig.projectId || env.GOOGLE_PROJECT_ID || undefined;
-  const oauthClientId = fileConfig.oauthClientId || env.GOOGLE_CLIENT_ID || undefined;
-  const oauthClientSecret = fileConfig.oauthClientSecret || env.GOOGLE_CLIENT_SECRET || undefined;
-  const oauthTokenPath = fileConfig.oauthTokenPath ? expandHomePath(fileConfig.oauthTokenPath) : env.GOOGLE_TOKEN_PATH ? expandHomePath(env.GOOGLE_TOKEN_PATH) : undefined;
-  const apiKey = fileConfig.apiKey || env.GEMINI_API_KEY || env.GOOGLE_GENERATIVE_AI_API_KEY || undefined;
+  const upstreamBaseUrl = (readTrimmedString(fileConfig.upstreamBaseUrl) || readTrimmedString(env.GEMINI_DECISIONS_UPSTREAM_URL) || DEFAULT_UPSTREAM_BASE_URL).replace(/\/+$/, "");
+  const defaultModel = readTrimmedString(fileConfig.defaultModel) || readTrimmedString(env.GEMINI_DECISIONS_MODEL) || DEFAULT_MODEL;
+  const projectId = readTrimmedString(fileConfig.projectId) || readTrimmedString(env.GOOGLE_PROJECT_ID);
+  const oauthClientId = readTrimmedString(fileConfig.oauthClientId) || readTrimmedString(env.GOOGLE_CLIENT_ID);
+  const oauthClientSecret = readTrimmedString(fileConfig.oauthClientSecret) || readTrimmedString(env.GOOGLE_CLIENT_SECRET);
+  const rawTokenPath = readTrimmedString(fileConfig.oauthTokenPath) || readTrimmedString(env.GOOGLE_TOKEN_PATH);
+  const oauthTokenPath = rawTokenPath ? expandHomePath(rawTokenPath) : undefined;
+  const apiKey = readTrimmedString(fileConfig.apiKey) || readTrimmedString(env.GEMINI_API_KEY) || readTrimmedString(env.GOOGLE_GENERATIVE_AI_API_KEY);
   return {
     proxyPort,
     upstreamBaseUrl,
@@ -74,19 +359,32 @@ function getBridgeConfig(env = process.env) {
     ...apiKey ? { apiKey } : {}
   };
 }
+function getPublicBridgeConfig(env = process.env) {
+  const config = getBridgeConfig(env);
+  const fileConfig = readRawConfigFile(config.configFile);
+  return {
+    proxyPort: config.proxyPort,
+    upstreamBaseUrl: config.upstreamBaseUrl,
+    defaultModel: config.defaultModel,
+    projectId: config.projectId ?? null,
+    oauthClientId: config.oauthClientId ?? null,
+    oauthTokenPath: config.oauthTokenPath ? formatHomePath(config.oauthTokenPath) : null,
+    hasApiKey: Boolean(config.apiKey),
+    hasOauthClientId: Boolean(config.oauthClientId),
+    hasOauthClientSecret: Boolean(config.oauthClientSecret),
+    configFile: formatHomePath(config.configFile),
+    envBacked: {
+      projectId: !readTrimmedString(fileConfig.projectId) && Boolean(readTrimmedString(env.GOOGLE_PROJECT_ID)),
+      oauthClientId: !readTrimmedString(fileConfig.oauthClientId) && Boolean(readTrimmedString(env.GOOGLE_CLIENT_ID)),
+      oauthClientSecret: !readTrimmedString(fileConfig.oauthClientSecret) && Boolean(readTrimmedString(env.GOOGLE_CLIENT_SECRET)),
+      oauthTokenPath: !readTrimmedString(fileConfig.oauthTokenPath) && Boolean(readTrimmedString(env.GOOGLE_TOKEN_PATH)),
+      apiKey: !readTrimmedString(fileConfig.apiKey) && Boolean(readTrimmedString(env.GEMINI_API_KEY) || readTrimmedString(env.GOOGLE_GENERATIVE_AI_API_KEY))
+    }
+  };
+}
 function updateBridgeConfigFile(updates, env = process.env) {
   const configFile = resolveConfigFilePath(env);
-  let existing = {};
-  try {
-    if (fs.existsSync(configFile)) {
-      const parsed = JSON.parse(fs.readFileSync(configFile, "utf-8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        existing = { ...parsed };
-      }
-    }
-  } catch {
-    existing = {};
-  }
+  const existing = readRawConfigFile(configFile);
   const merged = { ...existing };
   for (const [key, value] of Object.entries(updates)) {
     if (value === undefined)
@@ -94,7 +392,7 @@ function updateBridgeConfigFile(updates, env = process.env) {
     if (value === null || value === "") {
       delete merged[key];
     } else {
-      merged[key] = value;
+      merged[key] = typeof value === "string" ? value.trim() : value;
     }
   }
   fs.mkdirSync(path.dirname(configFile), { recursive: true });
@@ -234,14 +532,31 @@ async function refreshGoogleOAuthToken(refreshToken, sourcePath, nestedKey, conf
     refreshInFlight = null;
   }
 }
+function resolveEffectiveTokenState(authPath, record) {
+  const cached = memoryTokenCache && memoryTokenCache.sourcePath === authPath && memoryTokenCache.expires > (record.expires ?? 0) ? memoryTokenCache : null;
+  return {
+    access: cached?.access ?? record.access,
+    refresh: cached?.refresh ?? record.refresh,
+    expires: cached?.expires ?? record.expires
+  };
+}
 function inspectAuthStatus(config, env = process.env) {
+  const hasOauthClientId = Boolean(config.oauthClientId);
+  const hasOauthClientSecret = Boolean(config.oauthClientSecret);
+  const hasApiKey = Boolean(config.apiKey);
   if (config.apiKey) {
     return {
       configured: true,
       mode: "api-key",
       source: env.GEMINI_API_KEY || env.GOOGLE_GENERATIVE_AI_API_KEY ? "environment" : formatHomePath(config.configFile),
       ...config.projectId ? { projectId: config.projectId } : {},
-      expiresAt: null
+      expiresAt: null,
+      hasRefreshToken: false,
+      canRefresh: false,
+      refreshRequired: false,
+      hasOauthClientId,
+      hasOauthClientSecret,
+      hasApiKey
     };
   }
   for (const authPath of candidateOAuthPaths(config, env)) {
@@ -250,13 +565,42 @@ function inspectAuthStatus(config, env = process.env) {
         continue;
       const extracted = extractOAuthRecord(JSON.parse(fs.readFileSync(authPath, "utf-8")));
       if (extracted) {
-        const cached = memoryTokenCache?.sourcePath === authPath ? memoryTokenCache : null;
+        const effective = resolveEffectiveTokenState(authPath, extracted.record);
+        const expiresAt = effective.expires ?? null;
+        const hasRefreshToken = Boolean(effective.refresh);
+        const canRefresh = hasRefreshToken && hasOauthClientId;
+        const refreshRequired = hasRefreshToken && expiresAt !== null && Date.now() >= expiresAt - REFRESH_BUFFER_MS;
+        let warning;
+        if (hasRefreshToken && !hasOauthClientId) {
+          warning = refreshRequired ? {
+            code: "missing_oauth_client_id",
+            severity: "error",
+            message: "OAuth token needs refresh, but oauthClientId is unset. Configure in Gemini Decisions panel."
+          } : {
+            code: "missing_oauth_client_id",
+            severity: "warning",
+            message: "Missing oauthClientId: OAuth refresh will fail on expiry. Configure in Gemini Decisions panel."
+          };
+        } else if (!hasRefreshToken && expiresAt !== null && Date.now() >= expiresAt) {
+          warning = {
+            code: "expired_oauth_token",
+            severity: "error",
+            message: "OAuth access token is expired and has no refresh token."
+          };
+        }
         return {
           configured: true,
           mode: "oauth",
           source: formatHomePath(authPath),
           ...config.projectId ? { projectId: config.projectId } : {},
-          expiresAt: cached?.expires ?? extracted.record.expires ?? null
+          expiresAt,
+          hasRefreshToken,
+          canRefresh,
+          refreshRequired,
+          hasOauthClientId,
+          hasOauthClientSecret,
+          hasApiKey,
+          ...warning ? { warning } : {}
         };
       }
     } catch {}
@@ -267,15 +611,32 @@ function inspectAuthStatus(config, env = process.env) {
       mode: "oauth",
       source: "GOOGLE_OAUTH_ACCESS_TOKEN",
       ...config.projectId ? { projectId: config.projectId } : {},
-      expiresAt: null
+      expiresAt: null,
+      hasRefreshToken: false,
+      canRefresh: false,
+      refreshRequired: false,
+      hasOauthClientId,
+      hasOauthClientSecret,
+      hasApiKey
     };
   }
   return {
     configured: false,
     mode: "missing",
-    source: formatHomePath(path.join(os.homedir(), ".local", "share", "opencode", "auth.json")),
+    source: formatHomePath(config.oauthTokenPath ?? path.join(os.homedir(), ".local", "share", "opencode", "auth.json")),
     ...config.projectId ? { projectId: config.projectId } : {},
-    expiresAt: null
+    expiresAt: null,
+    hasRefreshToken: false,
+    canRefresh: false,
+    refreshRequired: false,
+    hasOauthClientId,
+    hasOauthClientSecret,
+    hasApiKey,
+    warning: {
+      code: "missing_credentials",
+      severity: "error",
+      message: "No OAuth credentials or API key found. Configure in Gemini Decisions panel."
+    }
   };
 }
 async function resolveUpstreamAuthHeaders(config, env = process.env, fetchImpl = fetch) {
@@ -298,10 +659,10 @@ async function resolveUpstreamAuthHeaders(config, env = process.env, fetchImpl =
     }
     if (!extracted)
       continue;
-    const cached = memoryTokenCache && memoryTokenCache.sourcePath === authPath && memoryTokenCache.expires > (extracted.record.expires ?? 0) ? memoryTokenCache : null;
-    const currentAccess = cached?.access ?? extracted.record.access;
-    const currentRefresh = cached?.refresh ?? extracted.record.refresh;
-    const currentExpires = cached?.expires ?? extracted.record.expires;
+    const effective = resolveEffectiveTokenState(authPath, extracted.record);
+    const currentAccess = effective.access;
+    const currentRefresh = effective.refresh;
+    const currentExpires = effective.expires;
     if (currentRefresh && currentExpires !== undefined && Date.now() >= currentExpires - REFRESH_BUFFER_MS) {
       const refreshed = await refreshGoogleOAuthToken(currentRefresh, authPath, extracted.nestedKey, config, env, fetchImpl);
       return {
@@ -834,6 +1195,31 @@ async function createBridgeServers(options = {}) {
     traces: []
   };
   let boundProxyPort = desiredProxyPort;
+  const serviceHost = env.OPENCHAMBER_HOST_CALLBACK_URL && serviceToken ? createServiceHost({ env }) : null;
+  let lastSyncedNeedsConfig = undefined;
+  function syncNeedsConfiguration(auth) {
+    const nextMessage = auth.warning ? auth.warning.message.slice(0, 200) : null;
+    if (!serviceHost || nextMessage === lastSyncedNeedsConfig)
+      return;
+    lastSyncedNeedsConfig = nextMessage;
+    serviceHost.needsConfiguration(nextMessage).catch(() => {});
+  }
+  function computeEffectiveHealthy(auth) {
+    return metrics.healthy && auth.configured && auth.warning?.severity !== "error";
+  }
+  function applyConfigUpdate(rawBody) {
+    const parsed = rawBody ? JSON.parse(rawBody) : {};
+    const updates = parseBridgeConfigUpdates(parsed);
+    const updated = updateBridgeConfigFile(updates, env);
+    metrics.healthy = true;
+    metrics.lastError = "";
+    const auth = inspectAuthStatus(updated, env);
+    syncNeedsConfiguration(auth);
+    return {
+      publicConfig: getPublicBridgeConfig(env),
+      auth
+    };
+  }
   function recordOutcome(params) {
     metrics.requests += 1;
     metrics.lastDurationMs = params.durationMs;
@@ -868,6 +1254,9 @@ async function createBridgeServers(options = {}) {
       ...params.error ? { error: params.error.slice(0, 160) } : {}
     };
     metrics.traces = [trace, ...metrics.traces.slice(0, MAX_RECENT_TRACES - 1)];
+    if (serviceHost) {
+      syncNeedsConfiguration(inspectAuthStatus(getBridgeConfig(env), env));
+    }
   }
   async function executeSystemOneDecision(rawPayload, protocolLabel) {
     const t0 = Date.now();
@@ -1015,21 +1404,24 @@ async function createBridgeServers(options = {}) {
   function buildGuestStatusView() {
     const currentConfig = getBridgeConfig(env);
     const auth = inspectAuthStatus(currentConfig, env);
+    syncNeedsConfiguration(auth);
     const avgMs = metrics.successful > 0 ? Math.round(metrics.totalDurationMs / metrics.successful) : 0;
-    const badgeTone = auth.configured ? "success" : "error";
-    const badgeLabel = auth.mode === "oauth" ? "OAuth" : auth.mode === "api-key" ? "API Key" : "No Auth";
+    const badgeTone = !auth.configured || auth.warning?.severity === "error" ? "error" : auth.warning?.severity === "warning" ? "warning" : "success";
+    const badgeLabel = auth.mode === "oauth" ? "OAuth" : auth.mode === "api-key" ? "API Key" : "No Auth";
+    const endpointDot = !auth.configured || auth.warning?.severity === "error" ? "error" : !metrics.healthy || auth.warning?.severity === "warning" ? "warning" : "success";
     const modelLabel = currentConfig.defaultModel.slice(0, 200) || "gemini-decision-1";
     const requestSummary = metrics.requests === 0 ? "0 processed" : metrics.failed > 0 ? `${metrics.successful} ok · ${metrics.failed} err` : `${metrics.successful} ok`;
     const requestTooltip = metrics.requests > 0 ? `${metrics.requests} total (${metrics.successful} ok${metrics.failed > 0 ? `, ${metrics.failed} err` : ""})${metrics.successful > 0 ? ` · avg ${avgMs}ms` : ""}` : "No decisions processed yet";
+    const endpointTooltip = auth.warning ? `127.0.0.1:${boundProxyPort} -> ${modelLabel} · ${auth.warning.message}` : `127.0.0.1:${boundProxyPort} -> ${modelLabel}`;
     const rows = [
       {
         kind: "line",
         id: "decisions-endpoint",
         label: "Bridge",
-        dot: auth.configured && metrics.healthy ? "success" : auth.configured ? "warning" : "error",
+        dot: endpointDot,
         badge: { label: badgeLabel, tone: badgeTone },
         value: `:${boundProxyPort}`,
-        tooltip: `127.0.0.1:${boundProxyPort} -> ${modelLabel}`.slice(0, 200)
+        tooltip: endpointTooltip.slice(0, 200)
       },
       {
         kind: "line",
@@ -1071,6 +1463,14 @@ async function createBridgeServers(options = {}) {
       text: (auth.projectId ? `Auth: ${auth.source} (${auth.projectId})` : `Auth: ${auth.source}`).slice(0, 200),
       tone: auth.configured ? "muted" : "warning"
     });
+    if (auth.warning) {
+      rows.push({
+        kind: "note",
+        id: "auth-warning",
+        text: auth.warning.message.slice(0, 200),
+        tone: auth.warning.severity === "error" ? "error" : "warning"
+      });
+    }
     if (metrics.lastSummary) {
       rows.push({
         kind: "note",
@@ -1100,6 +1500,7 @@ async function createBridgeServers(options = {}) {
   }
   function buildPanelStateSnapshot() {
     const currentConfig = getBridgeConfig(env);
+    const publicConfig = getPublicBridgeConfig(env);
     const auth = inspectAuthStatus(currentConfig, env);
     const avgDurationMs = metrics.successful > 0 ? Math.round(metrics.totalDurationMs / metrics.successful) : 0;
     return {
@@ -1110,6 +1511,7 @@ async function createBridgeServers(options = {}) {
       defaultModel: currentConfig.defaultModel,
       upstreamBaseUrl: currentConfig.upstreamBaseUrl,
       configFile: formatHomePath(currentConfig.configFile),
+      config: publicConfig,
       auth,
       stats: {
         requests: metrics.requests,
@@ -1118,7 +1520,7 @@ async function createBridgeServers(options = {}) {
         totalInputTokens: metrics.totalInputTokens,
         lastDurationMs: metrics.lastDurationMs,
         avgDurationMs,
-        healthy: metrics.healthy,
+        healthy: computeEffectiveHealthy(auth),
         lastSummary: metrics.lastSummary,
         lastError: metrics.lastError,
         latencyHistory: metrics.latencyHistory
@@ -1127,7 +1529,7 @@ async function createBridgeServers(options = {}) {
     };
   }
   const proxyServer = http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url ?? "/", `http://127.0.0.1:${boundProxyPort}`);
+    const reqUrl = new URL2(req.url ?? "/", `http://127.0.0.1:${boundProxyPort}`);
     const pathname = reqUrl.pathname;
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
@@ -1141,45 +1543,30 @@ async function createBridgeServers(options = {}) {
     try {
       if (req.method === "GET" && pathname === "/health") {
         const currentConfig = getBridgeConfig(env);
+        const auth = inspectAuthStatus(currentConfig, env);
         sendJson(res, 200, {
           status: "ok",
           service: "gemini-decisions-bridge",
           proxyPort: boundProxyPort,
           upstreamBaseUrl: currentConfig.upstreamBaseUrl,
           defaultModel: currentConfig.defaultModel,
-          auth: inspectAuthStatus(currentConfig, env),
-          healthy: metrics.healthy,
+          auth,
+          healthy: computeEffectiveHealthy(auth),
           configFile: formatHomePath(currentConfig.configFile)
         });
         return;
       }
       if (req.method === "GET" && pathname === "/config") {
-        const currentConfig = getBridgeConfig(env);
-        sendJson(res, 200, {
-          proxyPort: currentConfig.proxyPort,
-          upstreamBaseUrl: currentConfig.upstreamBaseUrl,
-          defaultModel: currentConfig.defaultModel,
-          projectId: currentConfig.projectId ?? null,
-          oauthTokenPath: currentConfig.oauthTokenPath ? formatHomePath(currentConfig.oauthTokenPath) : null,
-          hasApiKey: Boolean(currentConfig.apiKey),
-          hasOauthClientId: Boolean(currentConfig.oauthClientId),
-          configFile: formatHomePath(currentConfig.configFile)
-        });
+        sendJson(res, 200, getPublicBridgeConfig(env));
         return;
       }
       if (req.method === "POST" && pathname === "/config") {
         const raw = await readRequestBody(req);
-        const updates = raw ? JSON.parse(raw) : {};
-        const updated = updateBridgeConfigFile(updates, env);
+        const { publicConfig, auth } = applyConfigUpdate(raw);
         sendJson(res, 200, {
           ok: true,
-          proxyPort: updated.proxyPort,
-          upstreamBaseUrl: updated.upstreamBaseUrl,
-          defaultModel: updated.defaultModel,
-          projectId: updated.projectId ?? null,
-          hasApiKey: Boolean(updated.apiKey),
-          hasOauthClientId: Boolean(updated.oauthClientId),
-          configFile: formatHomePath(updated.configFile)
+          ...publicConfig,
+          auth
         });
         return;
       }
@@ -1233,7 +1620,7 @@ async function createBridgeServers(options = {}) {
         }
       });
     } catch (err) {
-      if (err instanceof SyntaxError || err instanceof ProtocolValidationError) {
+      if (err instanceof SyntaxError || err instanceof ProtocolValidationError || err instanceof ConfigValidationError) {
         sendJson(res, 400, {
           error: {
             code: "invalid_request",
@@ -1262,11 +1649,12 @@ async function createBridgeServers(options = {}) {
         sendJson(res, 401, { error: "Unauthorized" });
         return;
       }
-      const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const reqUrl = new URL2(req.url ?? "/", "http://127.0.0.1");
       const pathname = reqUrl.pathname;
       try {
         if (req.method === "GET" && pathname === "/health") {
-          sendJson(res, 200, { status: "ok", healthy: metrics.healthy });
+          const auth = inspectAuthStatus(getBridgeConfig(env), env);
+          sendJson(res, 200, { status: "ok", healthy: computeEffectiveHealthy(auth) });
           return;
         }
         if (req.method === "GET" && pathname === "/status") {
@@ -1295,6 +1683,21 @@ async function createBridgeServers(options = {}) {
           sendJson(res, 200, buildPanelStateSnapshot());
           return;
         }
+        if (req.method === "GET" && pathname === "/config") {
+          sendJson(res, 200, getPublicBridgeConfig(env));
+          return;
+        }
+        if (req.method === "POST" && pathname === "/config") {
+          const raw = await readRequestBody(req);
+          const { publicConfig, auth } = applyConfigUpdate(raw);
+          sendJson(res, 200, {
+            ok: true,
+            config: publicConfig,
+            auth,
+            state: buildPanelStateSnapshot()
+          });
+          return;
+        }
         if (req.method === "POST" && pathname === "/probe") {
           const outcome = await executeSystemOneDecision(PROBE_PAYLOAD, "playground");
           sendJson(res, outcome.status, {
@@ -1317,7 +1720,7 @@ async function createBridgeServers(options = {}) {
         }
         sendJson(res, 404, { error: "Not Found" });
       } catch (err) {
-        if (err instanceof SyntaxError || err instanceof ProtocolValidationError) {
+        if (err instanceof SyntaxError || err instanceof ProtocolValidationError || err instanceof ConfigValidationError) {
           sendJson(res, 400, { message: err.message, error: err.message });
           return;
         }
@@ -1327,6 +1730,7 @@ async function createBridgeServers(options = {}) {
     });
     boundServicePort = await listenLoopback(serviceServer, desiredServicePort);
   }
+  syncNeedsConfiguration(inspectAuthStatus(getBridgeConfig(env), env));
   return {
     proxyServer,
     proxyPort: boundProxyPort,

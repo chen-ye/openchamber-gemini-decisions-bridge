@@ -2,10 +2,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const DEFAULT_UPSTREAM_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
-const DEFAULT_MODEL = 'gemini-decision-1';
-const DEFAULT_PROXY_PORT = 4006;
+export const DEFAULT_UPSTREAM_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+export const DEFAULT_MODEL = 'gemini-decision-1';
+export const DEFAULT_PROXY_PORT = 4006;
 const REFRESH_BUFFER_MS = 5 * 60 * 1000;
+
+export class ConfigValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConfigValidationError';
+  }
+}
 
 export interface BridgeConfig {
   readonly proxyPort: number;
@@ -20,14 +27,40 @@ export interface BridgeConfig {
 }
 
 export interface BridgeConfigFile {
-  readonly proxyPort?: number;
-  readonly upstreamBaseUrl?: string;
-  readonly defaultModel?: string;
-  readonly projectId?: string;
-  readonly oauthClientId?: string;
-  readonly oauthClientSecret?: string;
-  readonly oauthTokenPath?: string;
-  readonly apiKey?: string;
+  readonly proxyPort?: number | null;
+  readonly upstreamBaseUrl?: string | null;
+  readonly defaultModel?: string | null;
+  readonly projectId?: string | null;
+  readonly oauthClientId?: string | null;
+  readonly oauthClientSecret?: string | null;
+  readonly oauthTokenPath?: string | null;
+  readonly apiKey?: string | null;
+}
+
+export interface PublicBridgeConfig {
+  readonly proxyPort: number;
+  readonly upstreamBaseUrl: string;
+  readonly defaultModel: string;
+  readonly projectId: string | null;
+  readonly oauthClientId: string | null;
+  readonly oauthTokenPath: string | null;
+  readonly hasApiKey: boolean;
+  readonly hasOauthClientId: boolean;
+  readonly hasOauthClientSecret: boolean;
+  readonly configFile: string;
+  readonly envBacked: {
+    readonly projectId: boolean;
+    readonly oauthClientId: boolean;
+    readonly oauthClientSecret: boolean;
+    readonly oauthTokenPath: boolean;
+    readonly apiKey: boolean;
+  };
+}
+
+export interface AuthWarning {
+  readonly code: 'missing_oauth_client_id' | 'expired_oauth_token' | 'missing_credentials';
+  readonly severity: 'warning' | 'error';
+  readonly message: string;
 }
 
 export interface AuthInspection {
@@ -36,6 +69,13 @@ export interface AuthInspection {
   readonly source: string;
   readonly projectId?: string;
   readonly expiresAt: number | null;
+  readonly hasRefreshToken: boolean;
+  readonly canRefresh: boolean;
+  readonly refreshRequired: boolean;
+  readonly hasOauthClientId: boolean;
+  readonly hasOauthClientSecret: boolean;
+  readonly hasApiKey: boolean;
+  readonly warning?: AuthWarning;
 }
 
 export interface ResolvedAuth {
@@ -92,21 +132,101 @@ function parsePort(raw: string | undefined): number | undefined {
   return Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535 ? parsed : undefined;
 }
 
-/** Loads bridge settings from disk and environment variables without exposing secrets. */
-export function getBridgeConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
-  const configFile = resolveConfigFilePath(env);
-  let fileConfig: BridgeConfigFile = {};
-
+function readRawConfigFile(configFile: string): Record<string, unknown> {
   try {
     if (fs.existsSync(configFile)) {
       const parsed: unknown = JSON.parse(fs.readFileSync(configFile, 'utf-8'));
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        fileConfig = parsed as BridgeConfigFile;
+        return { ...(parsed as Record<string, unknown>) };
       }
     }
   } catch (err) {
     console.warn('[gemini-decisions-bridge] Failed to parse config file:', err);
   }
+  return {};
+}
+
+function readTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+const STRING_CONFIG_KEYS = [
+  'upstreamBaseUrl',
+  'defaultModel',
+  'projectId',
+  'oauthClientId',
+  'oauthClientSecret',
+  'oauthTokenPath',
+  'apiKey',
+] as const;
+
+const ALLOWED_CONFIG_KEYS = new Set<string>(['proxyPort', ...STRING_CONFIG_KEYS]);
+
+/** Validates and normalizes incoming `POST /config` payloads at the HTTP boundary. */
+export function parseBridgeConfigUpdates(raw: unknown): BridgeConfigFile {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ConfigValidationError('Configuration update body must be a JSON object.');
+  }
+
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_CONFIG_KEYS.has(key)) {
+      throw new ConfigValidationError(`Unknown configuration field "${key}".`);
+    }
+  }
+
+  const result: Record<string, string | number | null> = {};
+
+  if ('proxyPort' in obj && obj.proxyPort !== undefined) {
+    if (obj.proxyPort === null) {
+      result.proxyPort = null;
+    } else if (typeof obj.proxyPort === 'number' && Number.isInteger(obj.proxyPort) && obj.proxyPort >= 1 && obj.proxyPort <= 65535) {
+      result.proxyPort = obj.proxyPort;
+    } else {
+      throw new ConfigValidationError('proxyPort must be an integer between 1 and 65535, or null.');
+    }
+  }
+
+  for (const key of STRING_CONFIG_KEYS) {
+    if (!(key in obj) || obj[key] === undefined) continue;
+    const val = obj[key];
+    if (val === null) {
+      result[key] = null;
+      continue;
+    }
+    if (typeof val !== 'string') {
+      throw new ConfigValidationError(`${key} must be a string or null.`);
+    }
+    const trimmed = val.trim();
+    if (trimmed.length === 0) {
+      result[key] = null;
+      continue;
+    }
+    if (key === 'upstreamBaseUrl') {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(trimmed);
+      } catch {
+        throw new ConfigValidationError('upstreamBaseUrl must be a valid HTTP or HTTPS URL.');
+      }
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        throw new ConfigValidationError('upstreamBaseUrl must use http:// or https://.');
+      }
+      result[key] = trimmed.replace(/\/+$/, '');
+      continue;
+    }
+    result[key] = trimmed;
+  }
+
+  return result as BridgeConfigFile;
+}
+
+/** Loads bridge settings from disk and environment variables without exposing secrets. */
+export function getBridgeConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
+  const configFile = resolveConfigFilePath(env);
+  const fileConfig = readRawConfigFile(configFile);
 
   const proxyPort =
     (typeof fileConfig.proxyPort === 'number' && Number.isInteger(fileConfig.proxyPort)
@@ -117,21 +237,21 @@ export function getBridgeConfig(env: NodeJS.ProcessEnv = process.env): BridgeCon
     DEFAULT_PROXY_PORT;
 
   const upstreamBaseUrl = (
-    fileConfig.upstreamBaseUrl ||
-    env.GEMINI_DECISIONS_UPSTREAM_URL ||
+    readTrimmedString(fileConfig.upstreamBaseUrl) ||
+    readTrimmedString(env.GEMINI_DECISIONS_UPSTREAM_URL) ||
     DEFAULT_UPSTREAM_BASE_URL
   ).replace(/\/+$/, '');
 
-  const defaultModel = fileConfig.defaultModel || env.GEMINI_DECISIONS_MODEL || DEFAULT_MODEL;
-  const projectId = fileConfig.projectId || env.GOOGLE_PROJECT_ID || undefined;
-  const oauthClientId = fileConfig.oauthClientId || env.GOOGLE_CLIENT_ID || undefined;
-  const oauthClientSecret = fileConfig.oauthClientSecret || env.GOOGLE_CLIENT_SECRET || undefined;
-  const oauthTokenPath = fileConfig.oauthTokenPath
-    ? expandHomePath(fileConfig.oauthTokenPath)
-    : env.GOOGLE_TOKEN_PATH
-      ? expandHomePath(env.GOOGLE_TOKEN_PATH)
-      : undefined;
-  const apiKey = fileConfig.apiKey || env.GEMINI_API_KEY || env.GOOGLE_GENERATIVE_AI_API_KEY || undefined;
+  const defaultModel = readTrimmedString(fileConfig.defaultModel) || readTrimmedString(env.GEMINI_DECISIONS_MODEL) || DEFAULT_MODEL;
+  const projectId = readTrimmedString(fileConfig.projectId) || readTrimmedString(env.GOOGLE_PROJECT_ID);
+  const oauthClientId = readTrimmedString(fileConfig.oauthClientId) || readTrimmedString(env.GOOGLE_CLIENT_ID);
+  const oauthClientSecret = readTrimmedString(fileConfig.oauthClientSecret) || readTrimmedString(env.GOOGLE_CLIENT_SECRET);
+  const rawTokenPath = readTrimmedString(fileConfig.oauthTokenPath) || readTrimmedString(env.GOOGLE_TOKEN_PATH);
+  const oauthTokenPath = rawTokenPath ? expandHomePath(rawTokenPath) : undefined;
+  const apiKey =
+    readTrimmedString(fileConfig.apiKey) ||
+    readTrimmedString(env.GEMINI_API_KEY) ||
+    readTrimmedString(env.GOOGLE_GENERATIVE_AI_API_KEY);
 
   return {
     proxyPort,
@@ -146,24 +266,42 @@ export function getBridgeConfig(env: NodeJS.ProcessEnv = process.env): BridgeCon
   };
 }
 
+/** Returns a secret-safe configuration snapshot with environment provenance flags. */
+export function getPublicBridgeConfig(env: NodeJS.ProcessEnv = process.env): PublicBridgeConfig {
+  const config = getBridgeConfig(env);
+  const fileConfig = readRawConfigFile(config.configFile);
+
+  return {
+    proxyPort: config.proxyPort,
+    upstreamBaseUrl: config.upstreamBaseUrl,
+    defaultModel: config.defaultModel,
+    projectId: config.projectId ?? null,
+    oauthClientId: config.oauthClientId ?? null,
+    oauthTokenPath: config.oauthTokenPath ? formatHomePath(config.oauthTokenPath) : null,
+    hasApiKey: Boolean(config.apiKey),
+    hasOauthClientId: Boolean(config.oauthClientId),
+    hasOauthClientSecret: Boolean(config.oauthClientSecret),
+    configFile: formatHomePath(config.configFile),
+    envBacked: {
+      projectId: !readTrimmedString(fileConfig.projectId) && Boolean(readTrimmedString(env.GOOGLE_PROJECT_ID)),
+      oauthClientId: !readTrimmedString(fileConfig.oauthClientId) && Boolean(readTrimmedString(env.GOOGLE_CLIENT_ID)),
+      oauthClientSecret:
+        !readTrimmedString(fileConfig.oauthClientSecret) && Boolean(readTrimmedString(env.GOOGLE_CLIENT_SECRET)),
+      oauthTokenPath: !readTrimmedString(fileConfig.oauthTokenPath) && Boolean(readTrimmedString(env.GOOGLE_TOKEN_PATH)),
+      apiKey:
+        !readTrimmedString(fileConfig.apiKey) &&
+        Boolean(readTrimmedString(env.GEMINI_API_KEY) || readTrimmedString(env.GOOGLE_GENERATIVE_AI_API_KEY)),
+    },
+  };
+}
+
 /** Merges and persists non-empty configuration updates to the user's config file. */
 export function updateBridgeConfigFile(
   updates: BridgeConfigFile,
   env: NodeJS.ProcessEnv = process.env,
 ): BridgeConfig {
   const configFile = resolveConfigFilePath(env);
-  let existing: Record<string, unknown> = {};
-
-  try {
-    if (fs.existsSync(configFile)) {
-      const parsed: unknown = JSON.parse(fs.readFileSync(configFile, 'utf-8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        existing = { ...(parsed as Record<string, unknown>) };
-      }
-    }
-  } catch {
-    existing = {};
-  }
+  const existing = readRawConfigFile(configFile);
 
   const merged: Record<string, unknown> = { ...existing };
   for (const [key, value] of Object.entries(updates)) {
@@ -171,7 +309,7 @@ export function updateBridgeConfigFile(
     if (value === null || value === '') {
       delete merged[key];
     } else {
-      merged[key] = value;
+      merged[key] = typeof value === 'string' ? value.trim() : value;
     }
   }
 
@@ -353,11 +491,33 @@ export function clearAuthCacheForTests(): void {
   refreshInFlight = null;
 }
 
+function resolveEffectiveTokenState(
+  authPath: string,
+  record: StoredOAuthRecord,
+): { access: string; refresh?: string; expires?: number } {
+  const cached =
+    memoryTokenCache &&
+    memoryTokenCache.sourcePath === authPath &&
+    memoryTokenCache.expires > (record.expires ?? 0)
+      ? memoryTokenCache
+      : null;
+
+  return {
+    access: cached?.access ?? record.access,
+    refresh: cached?.refresh ?? record.refresh,
+    expires: cached?.expires ?? record.expires,
+  };
+}
+
 /** Inspects credential readiness without exposing secrets or mutating tokens. */
 export function inspectAuthStatus(
   config: BridgeConfig,
   env: NodeJS.ProcessEnv = process.env,
 ): AuthInspection {
+  const hasOauthClientId = Boolean(config.oauthClientId);
+  const hasOauthClientSecret = Boolean(config.oauthClientSecret);
+  const hasApiKey = Boolean(config.apiKey);
+
   if (config.apiKey) {
     return {
       configured: true,
@@ -365,6 +525,12 @@ export function inspectAuthStatus(
       source: env.GEMINI_API_KEY || env.GOOGLE_GENERATIVE_AI_API_KEY ? 'environment' : formatHomePath(config.configFile),
       ...(config.projectId ? { projectId: config.projectId } : {}),
       expiresAt: null,
+      hasRefreshToken: false,
+      canRefresh: false,
+      refreshRequired: false,
+      hasOauthClientId,
+      hasOauthClientSecret,
+      hasApiKey,
     };
   }
 
@@ -373,13 +539,49 @@ export function inspectAuthStatus(
       if (!fs.existsSync(authPath)) continue;
       const extracted = extractOAuthRecord(JSON.parse(fs.readFileSync(authPath, 'utf-8')));
       if (extracted) {
-        const cached = memoryTokenCache?.sourcePath === authPath ? memoryTokenCache : null;
+        const effective = resolveEffectiveTokenState(authPath, extracted.record);
+        const expiresAt = effective.expires ?? null;
+        const hasRefreshToken = Boolean(effective.refresh);
+        const canRefresh = hasRefreshToken && hasOauthClientId;
+        const refreshRequired =
+          hasRefreshToken && expiresAt !== null && Date.now() >= expiresAt - REFRESH_BUFFER_MS;
+
+        let warning: AuthWarning | undefined;
+        if (hasRefreshToken && !hasOauthClientId) {
+          warning = refreshRequired
+            ? {
+                code: 'missing_oauth_client_id',
+                severity: 'error',
+                message:
+                  'OAuth token needs refresh, but oauthClientId is unset. Configure in Gemini Decisions panel.',
+              }
+            : {
+                code: 'missing_oauth_client_id',
+                severity: 'warning',
+                message:
+                  'Missing oauthClientId: OAuth refresh will fail on expiry. Configure in Gemini Decisions panel.',
+              };
+        } else if (!hasRefreshToken && expiresAt !== null && Date.now() >= expiresAt) {
+          warning = {
+            code: 'expired_oauth_token',
+            severity: 'error',
+            message: 'OAuth access token is expired and has no refresh token.',
+          };
+        }
+
         return {
           configured: true,
           mode: 'oauth',
           source: formatHomePath(authPath),
           ...(config.projectId ? { projectId: config.projectId } : {}),
-          expiresAt: cached?.expires ?? extracted.record.expires ?? null,
+          expiresAt,
+          hasRefreshToken,
+          canRefresh,
+          refreshRequired,
+          hasOauthClientId,
+          hasOauthClientSecret,
+          hasApiKey,
+          ...(warning ? { warning } : {}),
         };
       }
     } catch {
@@ -394,15 +596,32 @@ export function inspectAuthStatus(
       source: 'GOOGLE_OAUTH_ACCESS_TOKEN',
       ...(config.projectId ? { projectId: config.projectId } : {}),
       expiresAt: null,
+      hasRefreshToken: false,
+      canRefresh: false,
+      refreshRequired: false,
+      hasOauthClientId,
+      hasOauthClientSecret,
+      hasApiKey,
     };
   }
 
   return {
     configured: false,
     mode: 'missing',
-    source: formatHomePath(path.join(os.homedir(), '.local', 'share', 'opencode', 'auth.json')),
+    source: formatHomePath(config.oauthTokenPath ?? path.join(os.homedir(), '.local', 'share', 'opencode', 'auth.json')),
     ...(config.projectId ? { projectId: config.projectId } : {}),
     expiresAt: null,
+    hasRefreshToken: false,
+    canRefresh: false,
+    refreshRequired: false,
+    hasOauthClientId,
+    hasOauthClientSecret,
+    hasApiKey,
+    warning: {
+      code: 'missing_credentials',
+      severity: 'error',
+      message: 'No OAuth credentials or API key found. Configure in Gemini Decisions panel.',
+    },
   };
 }
 
@@ -431,16 +650,10 @@ export async function resolveUpstreamAuthHeaders(
     }
     if (!extracted) continue;
 
-    const cached =
-      memoryTokenCache &&
-      memoryTokenCache.sourcePath === authPath &&
-      memoryTokenCache.expires > (extracted.record.expires ?? 0)
-        ? memoryTokenCache
-        : null;
-
-    const currentAccess = cached?.access ?? extracted.record.access;
-    const currentRefresh = cached?.refresh ?? extracted.record.refresh;
-    const currentExpires = cached?.expires ?? extracted.record.expires;
+    const effective = resolveEffectiveTokenState(authPath, extracted.record);
+    const currentAccess = effective.access;
+    const currentRefresh = effective.refresh;
+    const currentExpires = effective.expires;
 
     if (currentRefresh && currentExpires !== undefined && Date.now() >= currentExpires - REFRESH_BUFFER_MS) {
       const refreshed = await refreshGoogleOAuthToken(

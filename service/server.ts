@@ -1,13 +1,17 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { URL } from 'node:url';
+import { createServiceHost } from '@openchamber/sdk';
 import {
+  ConfigValidationError,
   formatHomePath,
   getBridgeConfig,
+  getPublicBridgeConfig,
   inspectAuthStatus,
+  parseBridgeConfigUpdates,
   resolveUpstreamAuthHeaders,
   updateBridgeConfigFile,
-  type BridgeConfigFile,
+  type AuthInspection,
 } from './auth.ts';
 import {
   normalizeNativeGoogleDecisionRequest,
@@ -165,6 +169,39 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
   };
 
   let boundProxyPort = desiredProxyPort;
+  const serviceHost =
+    env.OPENCHAMBER_HOST_CALLBACK_URL && serviceToken ? createServiceHost({ env }) : null;
+  let lastSyncedNeedsConfig: string | null | undefined = undefined;
+
+  function syncNeedsConfiguration(auth: AuthInspection): void {
+    const nextMessage = auth.warning ? auth.warning.message.slice(0, 200) : null;
+    if (!serviceHost || nextMessage === lastSyncedNeedsConfig) return;
+    lastSyncedNeedsConfig = nextMessage;
+    void serviceHost.needsConfiguration(nextMessage).catch(() => {
+      // Host callback may not be ready or may reject during shutdown/tests
+    });
+  }
+
+  function computeEffectiveHealthy(auth: AuthInspection): boolean {
+    return metrics.healthy && auth.configured && auth.warning?.severity !== 'error';
+  }
+
+  function applyConfigUpdate(rawBody: string): {
+    publicConfig: ReturnType<typeof getPublicBridgeConfig>;
+    auth: AuthInspection;
+  } {
+    const parsed: unknown = rawBody ? JSON.parse(rawBody) : {};
+    const updates = parseBridgeConfigUpdates(parsed);
+    const updated = updateBridgeConfigFile(updates, env);
+    metrics.healthy = true;
+    metrics.lastError = '';
+    const auth = inspectAuthStatus(updated, env);
+    syncNeedsConfiguration(auth);
+    return {
+      publicConfig: getPublicBridgeConfig(env),
+      auth,
+    };
+  }
 
   function recordOutcome(params: {
     protocol: 'systemone' | 'google' | 'playground';
@@ -210,6 +247,9 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
       ...(params.error ? { error: params.error.slice(0, 160) } : {}),
     };
     metrics.traces = [trace, ...metrics.traces.slice(0, MAX_RECENT_TRACES - 1)];
+    if (serviceHost) {
+      syncNeedsConfiguration(inspectAuthStatus(getBridgeConfig(env), env));
+    }
   }
 
   async function executeSystemOneDecision(
@@ -408,10 +448,22 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
   function buildGuestStatusView() {
     const currentConfig = getBridgeConfig(env);
     const auth = inspectAuthStatus(currentConfig, env);
+    syncNeedsConfiguration(auth);
     const avgMs = metrics.successful > 0 ? Math.round(metrics.totalDurationMs / metrics.successful) : 0;
 
-    const badgeTone = auth.configured ? 'success' : 'error';
-    const badgeLabel = auth.mode === 'oauth' ? 'OAuth' : auth.mode === 'api-key' ? 'API Key' : 'No Auth';
+    const badgeTone =
+      !auth.configured || auth.warning?.severity === 'error'
+        ? 'error'
+        : auth.warning?.severity === 'warning'
+          ? 'warning'
+          : 'success';
+    const badgeLabel = auth.mode === 'oauth' ? 'OAuth' : auth.mode === 'api-key' ? 'API\u00A0Key' : 'No\u00A0Auth';
+    const endpointDot =
+      !auth.configured || auth.warning?.severity === 'error'
+        ? 'error'
+        : !metrics.healthy || auth.warning?.severity === 'warning'
+          ? 'warning'
+          : 'success';
     const modelLabel = currentConfig.defaultModel.slice(0, 200) || 'gemini-decision-1';
     const requestSummary =
       metrics.requests === 0
@@ -423,16 +475,19 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
       metrics.requests > 0
         ? `${metrics.requests} total (${metrics.successful} ok${metrics.failed > 0 ? `, ${metrics.failed} err` : ''})${metrics.successful > 0 ? ` · avg ${avgMs}ms` : ''}`
         : 'No decisions processed yet';
+    const endpointTooltip = auth.warning
+      ? `127.0.0.1:${boundProxyPort} -> ${modelLabel} · ${auth.warning.message}`
+      : `127.0.0.1:${boundProxyPort} -> ${modelLabel}`;
 
     const rows: Array<Record<string, unknown>> = [
       {
         kind: 'line',
         id: 'decisions-endpoint',
         label: 'Bridge',
-        dot: auth.configured && metrics.healthy ? 'success' : auth.configured ? 'warning' : 'error',
+        dot: endpointDot,
         badge: { label: badgeLabel, tone: badgeTone },
         value: `:${boundProxyPort}`,
-        tooltip: `127.0.0.1:${boundProxyPort} -> ${modelLabel}`.slice(0, 200),
+        tooltip: endpointTooltip.slice(0, 200),
       },
       {
         kind: 'line',
@@ -477,6 +532,15 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
       tone: auth.configured ? 'muted' : 'warning',
     });
 
+    if (auth.warning) {
+      rows.push({
+        kind: 'note',
+        id: 'auth-warning',
+        text: auth.warning.message.slice(0, 200),
+        tone: auth.warning.severity === 'error' ? 'error' : 'warning',
+      });
+    }
+
     if (metrics.lastSummary) {
       rows.push({
         kind: 'note',
@@ -509,6 +573,7 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
 
   function buildPanelStateSnapshot() {
     const currentConfig = getBridgeConfig(env);
+    const publicConfig = getPublicBridgeConfig(env);
     const auth = inspectAuthStatus(currentConfig, env);
     const avgDurationMs = metrics.successful > 0 ? Math.round(metrics.totalDurationMs / metrics.successful) : 0;
 
@@ -520,6 +585,7 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
       defaultModel: currentConfig.defaultModel,
       upstreamBaseUrl: currentConfig.upstreamBaseUrl,
       configFile: formatHomePath(currentConfig.configFile),
+      config: publicConfig,
       auth,
       stats: {
         requests: metrics.requests,
@@ -528,7 +594,7 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
         totalInputTokens: metrics.totalInputTokens,
         lastDurationMs: metrics.lastDurationMs,
         avgDurationMs,
-        healthy: metrics.healthy,
+        healthy: computeEffectiveHealthy(auth),
         lastSummary: metrics.lastSummary,
         lastError: metrics.lastError,
         latencyHistory: metrics.latencyHistory,
@@ -555,47 +621,32 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
     try {
       if (req.method === 'GET' && pathname === '/health') {
         const currentConfig = getBridgeConfig(env);
+        const auth = inspectAuthStatus(currentConfig, env);
         sendJson(res, 200, {
           status: 'ok',
           service: 'gemini-decisions-bridge',
           proxyPort: boundProxyPort,
           upstreamBaseUrl: currentConfig.upstreamBaseUrl,
           defaultModel: currentConfig.defaultModel,
-          auth: inspectAuthStatus(currentConfig, env),
-          healthy: metrics.healthy,
+          auth,
+          healthy: computeEffectiveHealthy(auth),
           configFile: formatHomePath(currentConfig.configFile),
         });
         return;
       }
 
       if (req.method === 'GET' && pathname === '/config') {
-        const currentConfig = getBridgeConfig(env);
-        sendJson(res, 200, {
-          proxyPort: currentConfig.proxyPort,
-          upstreamBaseUrl: currentConfig.upstreamBaseUrl,
-          defaultModel: currentConfig.defaultModel,
-          projectId: currentConfig.projectId ?? null,
-          oauthTokenPath: currentConfig.oauthTokenPath ? formatHomePath(currentConfig.oauthTokenPath) : null,
-          hasApiKey: Boolean(currentConfig.apiKey),
-          hasOauthClientId: Boolean(currentConfig.oauthClientId),
-          configFile: formatHomePath(currentConfig.configFile),
-        });
+        sendJson(res, 200, getPublicBridgeConfig(env));
         return;
       }
 
       if (req.method === 'POST' && pathname === '/config') {
         const raw = await readRequestBody(req);
-        const updates = (raw ? JSON.parse(raw) : {}) as BridgeConfigFile;
-        const updated = updateBridgeConfigFile(updates, env);
+        const { publicConfig, auth } = applyConfigUpdate(raw);
         sendJson(res, 200, {
           ok: true,
-          proxyPort: updated.proxyPort,
-          upstreamBaseUrl: updated.upstreamBaseUrl,
-          defaultModel: updated.defaultModel,
-          projectId: updated.projectId ?? null,
-          hasApiKey: Boolean(updated.apiKey),
-          hasOauthClientId: Boolean(updated.oauthClientId),
-          configFile: formatHomePath(updated.configFile),
+          ...publicConfig,
+          auth,
         });
         return;
       }
@@ -657,7 +708,7 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
         },
       });
     } catch (err) {
-      if (err instanceof SyntaxError || err instanceof ProtocolValidationError) {
+      if (err instanceof SyntaxError || err instanceof ProtocolValidationError || err instanceof ConfigValidationError) {
         sendJson(res, 400, {
           error: {
             code: 'invalid_request',
@@ -696,7 +747,8 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
 
       try {
         if (req.method === 'GET' && pathname === '/health') {
-          sendJson(res, 200, { status: 'ok', healthy: metrics.healthy });
+          const auth = inspectAuthStatus(getBridgeConfig(env), env);
+          sendJson(res, 200, { status: 'ok', healthy: computeEffectiveHealthy(auth) });
           return;
         }
 
@@ -729,6 +781,23 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
           return;
         }
 
+        if (req.method === 'GET' && pathname === '/config') {
+          sendJson(res, 200, getPublicBridgeConfig(env));
+          return;
+        }
+
+        if (req.method === 'POST' && pathname === '/config') {
+          const raw = await readRequestBody(req);
+          const { publicConfig, auth } = applyConfigUpdate(raw);
+          sendJson(res, 200, {
+            ok: true,
+            config: publicConfig,
+            auth,
+            state: buildPanelStateSnapshot(),
+          });
+          return;
+        }
+
         if (req.method === 'POST' && pathname === '/probe') {
           const outcome = await executeSystemOneDecision(PROBE_PAYLOAD, 'playground');
           sendJson(res, outcome.status, {
@@ -753,7 +822,7 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
 
         sendJson(res, 404, { error: 'Not Found' });
       } catch (err) {
-        if (err instanceof SyntaxError || err instanceof ProtocolValidationError) {
+        if (err instanceof SyntaxError || err instanceof ProtocolValidationError || err instanceof ConfigValidationError) {
           sendJson(res, 400, { message: err.message, error: err.message });
           return;
         }
@@ -764,6 +833,8 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
 
     boundServicePort = await listenLoopback(serviceServer, desiredServicePort);
   }
+
+  syncNeedsConfiguration(inspectAuthStatus(getBridgeConfig(env), env));
 
   return {
     proxyServer,

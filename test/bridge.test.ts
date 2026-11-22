@@ -488,4 +488,209 @@ describe('gemini-decisions-bridge behavioral e2e suite', () => {
       await noProjectBridge.close();
     }
   });
+
+  it('surfaces proactive missing-oauthClientId warnings across /health, /status, and needsConfiguration and clears them on /config save', async () => {
+    const callbackEvents: Array<{ method: string; input: Record<string, unknown> }> = [];
+    const callbackServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as {
+          method: string;
+          input: Record<string, unknown>;
+        };
+        callbackEvents.push(parsed);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ result: { ok: true } }));
+      });
+    });
+
+    const callbackPort = await new Promise<number>((resolve) => {
+      callbackServer.listen(0, '127.0.0.1', () => {
+        resolve((callbackServer.address() as AddressInfo).port);
+      });
+    });
+
+    // Valid token (>5m remaining) with refresh token, but no oauthClientId
+    fs.writeFileSync(
+      authPath,
+      JSON.stringify({
+        google: {
+          type: 'oauth',
+          access: 'ya29.valid-token',
+          refresh: '1//refresh-token',
+          expires: Date.now() + 30 * 60_000,
+        },
+      }),
+    );
+
+    const warnBridge = await createBridgeServers({
+      proxyPortOverride: 0,
+      servicePortOverride: 0,
+      env: {
+        OPENCODE_AUTH_PATH: authPath,
+        BRIDGE_CONFIG_PATH: configPath,
+        GEMINI_DECISIONS_UPSTREAM_URL: `http://127.0.0.1:${upstreamPort}/v1beta`,
+        GOOGLE_OAUTH_TOKEN_URL: `http://127.0.0.1:${upstreamPort}/token`,
+        OPENCHAMBER_SERVICE_TOKEN: 'test-service-secret',
+        OPENCHAMBER_HOST_CALLBACK_URL: `http://127.0.0.1:${callbackPort}`,
+      },
+    });
+
+    const authHeaders = { Authorization: 'Bearer test-service-secret' };
+
+    try {
+      // Allow fire-and-forget startup callback to arrive
+      await new Promise((r) => setTimeout(r, 40));
+      expect(callbackEvents.some((e) => e.method === 'status.set' && typeof e.input.needsConfiguration === 'string')).toBe(
+        true,
+      );
+
+      const healthRes = await fetch(`http://127.0.0.1:${warnBridge.proxyPort}/health`);
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as {
+        healthy: boolean;
+        auth: {
+          configured: boolean;
+          canRefresh: boolean;
+          refreshRequired: boolean;
+          warning?: { code: string; severity: string; message: string };
+        };
+      };
+      expect(healthJson.healthy).toBe(true);
+      expect(healthJson.auth.configured).toBe(true);
+      expect(healthJson.auth.canRefresh).toBe(false);
+      expect(healthJson.auth.refreshRequired).toBe(false);
+      expect(healthJson.auth.warning?.code).toBe('missing_oauth_client_id');
+      expect(healthJson.auth.warning?.severity).toBe('warning');
+
+      const statusRes = await fetch(`http://127.0.0.1:${warnBridge.servicePort}/status`, { headers: authHeaders });
+      expect(statusRes.status).toBe(200);
+      const statusJson: unknown = await statusRes.json();
+      const parsedStatus = guestStatusViewSchema.safeParse(statusJson);
+      expect(parsedStatus.success).toBe(true);
+      if (parsedStatus.success) {
+        const endpointRow = parsedStatus.data.rows.find((r) => r.id === 'decisions-endpoint');
+        const warnNote = parsedStatus.data.rows.find((r) => r.id === 'auth-warning');
+        expect(endpointRow?.kind).toBe('line');
+        if (endpointRow?.kind === 'line') {
+          expect(endpointRow.dot).toBe('warning');
+          expect(endpointRow.badge?.tone).toBe('warning');
+        }
+        expect(warnNote?.kind).toBe('note');
+        if (warnNote?.kind === 'note') {
+          expect(warnNote.tone).toBe('warning');
+          expect(warnNote.text).toContain('oauthClientId');
+        }
+      }
+
+      // Now expire the token -> severity escalates to error and /health reports healthy: false
+      fs.writeFileSync(
+        authPath,
+        JSON.stringify({
+          google: {
+            type: 'oauth',
+            access: 'ya29.expired-token',
+            refresh: '1//refresh-token',
+            expires: Date.now() - 60_000,
+          },
+        }),
+      );
+
+      const expiredHealthRes = await fetch(`http://127.0.0.1:${warnBridge.proxyPort}/health`);
+      const expiredHealth = (await expiredHealthRes.json()) as {
+        healthy: boolean;
+        auth: { refreshRequired: boolean; warning?: { severity: string } };
+      };
+      expect(expiredHealth.healthy).toBe(false);
+      expect(expiredHealth.auth.refreshRequired).toBe(true);
+      expect(expiredHealth.auth.warning?.severity).toBe('error');
+
+      const expiredStatusRes = await fetch(`http://127.0.0.1:${warnBridge.servicePort}/status`, { headers: authHeaders });
+      const expiredStatus = guestStatusViewSchema.parse(await expiredStatusRes.json());
+      const expiredWarnNote = expiredStatus.rows.find((r) => r.id === 'auth-warning');
+      expect(expiredWarnNote?.kind === 'note' ? expiredWarnNote.tone : null).toBe('error');
+
+      // Invalid config update -> 400
+      const badUrlRes = await fetch(`http://127.0.0.1:${warnBridge.servicePort}/config`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upstreamBaseUrl: 'ftp://invalid.example' }),
+      });
+      expect(badUrlRes.status).toBe(400);
+
+      const unknownFieldRes = await fetch(`http://127.0.0.1:${warnBridge.servicePort}/config`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ unknownKey: 'nope' }),
+      });
+      expect(unknownFieldRes.status).toBe(400);
+
+      // Save oauthClientId + secret via service /config -> clears warning & needsConfiguration(null)
+      const saveRes = await fetch(`http://127.0.0.1:${warnBridge.servicePort}/config`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          oauthClientId: '  saved-client-id.apps.googleusercontent.com  ',
+          oauthClientSecret: '  saved-secret  ',
+          projectId: '  saved-project  ',
+        }),
+      });
+      expect(saveRes.status).toBe(200);
+      const saveJson = (await saveRes.json()) as {
+        ok: boolean;
+        config: { oauthClientId: string; hasOauthClientSecret: boolean; projectId: string };
+        auth: { canRefresh: boolean; warning?: unknown };
+        state: { auth: { canRefresh: boolean; warning?: unknown } };
+      };
+      expect(saveJson.ok).toBe(true);
+      expect(saveJson.config.oauthClientId).toBe('saved-client-id.apps.googleusercontent.com');
+      expect(saveJson.config.hasOauthClientSecret).toBe(true);
+      expect(saveJson.config.projectId).toBe('saved-project');
+      expect(saveJson.auth.canRefresh).toBe(true);
+      expect(saveJson.auth.warning).toBeUndefined();
+      expect(saveJson.state.auth.warning).toBeUndefined();
+
+      await new Promise((r) => setTimeout(r, 40));
+      const lastCb = callbackEvents[callbackEvents.length - 1];
+      expect(lastCb?.method).toBe('status.set');
+      expect(lastCb?.input.needsConfiguration).toBeNull();
+
+      // Verify GET /config never exposes oauthClientSecret
+      const getConfigRes = await fetch(`http://127.0.0.1:${warnBridge.servicePort}/config`, { headers: authHeaders });
+      const getConfigText = await getConfigRes.text();
+      expect(getConfigText).not.toContain('saved-secret');
+
+      // Now probe succeeds using saved config credentials!
+      const probeRes = await fetch(`http://127.0.0.1:${warnBridge.servicePort}/probe`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      expect(probeRes.status).toBe(200);
+      const tokenCall = recordedUpstream.find((r) => r.url === '/token');
+      expect(tokenCall?.body).toEqual({
+        client_id: 'saved-client-id.apps.googleusercontent.com',
+        client_secret: 'saved-secret',
+        refresh_token: '1//refresh-token',
+        grant_type: 'refresh_token',
+      });
+
+      // Clear secret while keeping oauthClientId
+      const clearSecretRes = await fetch(`http://127.0.0.1:${warnBridge.servicePort}/config`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ oauthClientSecret: null }),
+      });
+      expect(clearSecretRes.status).toBe(200);
+      const cleared = (await clearSecretRes.json()) as {
+        config: { hasOauthClientId: boolean; hasOauthClientSecret: boolean };
+      };
+      expect(cleared.config.hasOauthClientId).toBe(true);
+      expect(cleared.config.hasOauthClientSecret).toBe(false);
+    } finally {
+      await warnBridge.close();
+      await new Promise<void>((resolve) => callbackServer.close(() => resolve()));
+    }
+  });
 });
