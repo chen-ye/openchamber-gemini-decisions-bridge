@@ -18,12 +18,12 @@
     },
     "id": "gemini-decisions-bridge",
     "name": "Gemini Decisions Bridge",
-    "icon": "icon.svg",
+    "icon": "node-tree",
     "contributes": {
       "panel": {
         "id": "gemini-decisions",
         "name": "Gemini Decisions",
-        "icon": "icon.svg",
+        "icon": "node-tree",
         "entry": "panel/index.html"
       },
       "service": {
