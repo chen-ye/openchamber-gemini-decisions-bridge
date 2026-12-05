@@ -14,7 +14,7 @@
   "openchamber": {
     "apiVersion": 1,
     "engines": {
-      "openchamber": ">=2.7.0"
+      "openchamber": ">=2.9.0"
     },
     "id": "gemini-decisions-bridge",
     "name": "Gemini Decisions Bridge",
@@ -41,14 +41,14 @@
     }
   },
   "dependencies": {
-    "@openchamber/sdk": "2.7.0"
+    "@openchamber/sdk": "2.9.0"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.4",
-    "@types/node": "^26.6.6",
-    "playwright": "^1.65.1"
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.11",
+    "playwright": "^1.65.2"
   },
   "peerDependencies": {
-    "typescript": "^7"
+    "typescript": "^7.0.2"
   }
 }
