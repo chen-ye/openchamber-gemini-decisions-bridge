@@ -1,7 +1,7 @@
 {
   "name": "gemini-decisions-bridge",
   "version": "1.0.0",
-  "description": "Local Google Gemini Decisions API (gemini-decision-1) bridge with OAuth auto-refresh and SystemOne/Jev translation for OpenChamber and OpenCode",
+  "description": "Local Google Gemini Decisions API (gemini-decision-2) bridge with OAuth auto-refresh and SystemOne/Jev translation for OpenChamber and OpenCode",
   "license": "MIT",
   "private": true,
   "type": "module",

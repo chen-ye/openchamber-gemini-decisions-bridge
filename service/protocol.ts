@@ -407,7 +407,7 @@ function translateQuestion(questionKey: string, raw: unknown): GoogleQuestion {
 /** Translates a SystemOne / OpenChamber Jev request payload into a Google `/v1beta/decisions` payload. */
 export function translateSystemOneToGoogle(
   rawBody: unknown,
-  defaultModel: string = 'gemini-decision-1',
+  defaultModel: string = 'gemini-decision-2',
 ): GoogleDecisionRequest {
   if (!isPlainRecord(rawBody)) {
     throw new ProtocolValidationError('Request body must be a JSON object.');
@@ -441,7 +441,7 @@ export function translateSystemOneToGoogle(
 /** Normalizes a native Google `/v1beta/decisions` request payload while preserving native fields. */
 export function normalizeNativeGoogleDecisionRequest(
   rawBody: unknown,
-  defaultModel: string = 'gemini-decision-1',
+  defaultModel: string = 'gemini-decision-2',
 ): Record<string, unknown> {
   if (!isPlainRecord(rawBody)) {
     throw new ProtocolValidationError('Request body must be a JSON object.');

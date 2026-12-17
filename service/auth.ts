@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const DEFAULT_UPSTREAM_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
-export const DEFAULT_MODEL = 'gemini-decision-1';
+export const DEFAULT_MODEL = 'gemini-decision-2';
 export const DEFAULT_PROXY_PORT = 4006;
 const REFRESH_BUFFER_MS = 5 * 60 * 1000;
 

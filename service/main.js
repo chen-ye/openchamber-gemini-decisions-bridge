@@ -220,7 +220,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 var DEFAULT_UPSTREAM_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
-var DEFAULT_MODEL = "gemini-decision-1";
+var DEFAULT_MODEL = "gemini-decision-2";
 var DEFAULT_PROXY_PORT = 4006;
 var REFRESH_BUFFER_MS = 5 * 60 * 1000;
 
@@ -1005,7 +1005,7 @@ function translateQuestion(questionKey, raw) {
   }
   throw new ProtocolValidationError(`Unsupported question type "${String(type)}" on "${questionKey}".`);
 }
-function translateSystemOneToGoogle(rawBody, defaultModel = "gemini-decision-1") {
+function translateSystemOneToGoogle(rawBody, defaultModel = "gemini-decision-2") {
   if (!isPlainRecord(rawBody)) {
     throw new ProtocolValidationError("Request body must be a JSON object.");
   }
@@ -1026,7 +1026,7 @@ function translateSystemOneToGoogle(rawBody, defaultModel = "gemini-decision-1")
     ...labels ? { labels } : {}
   };
 }
-function normalizeNativeGoogleDecisionRequest(rawBody, defaultModel = "gemini-decision-1") {
+function normalizeNativeGoogleDecisionRequest(rawBody, defaultModel = "gemini-decision-2") {
   if (!isPlainRecord(rawBody)) {
     throw new ProtocolValidationError("Request body must be a JSON object.");
   }
@@ -1417,7 +1417,7 @@ async function createBridgeServers(options = {}) {
     const badgeTone = !auth.configured || auth.warning?.severity === "error" ? "error" : auth.warning?.severity === "warning" ? "warning" : "success";
     const badgeLabel = auth.mode === "oauth" ? "OAuth" : auth.mode === "api-key" ? "API Key" : "No Auth";
     const endpointDot = !auth.configured || auth.warning?.severity === "error" ? "error" : !metrics.healthy || auth.warning?.severity === "warning" ? "warning" : "success";
-    const modelLabel = currentConfig.defaultModel.slice(0, 200) || "gemini-decision-1";
+    const modelLabel = currentConfig.defaultModel.slice(0, 200) || "gemini-decision-2";
     const requestSummary = metrics.requests === 0 ? "0 processed" : metrics.failed > 0 ? `${metrics.successful} ok · ${metrics.failed} err` : `${metrics.successful} ok`;
     const requestTooltip = metrics.requests > 0 ? `${metrics.requests} total (${metrics.successful} ok${metrics.failed > 0 ? `, ${metrics.failed} err` : ""})${metrics.successful > 0 ? ` · avg ${avgMs}ms` : ""}` : "No decisions processed yet";
     const endpointTooltip = auth.warning ? `127.0.0.1:${boundProxyPort} -> ${modelLabel} · ${auth.warning.message}` : `127.0.0.1:${boundProxyPort} -> ${modelLabel}`;

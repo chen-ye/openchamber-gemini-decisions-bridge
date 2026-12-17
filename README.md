@@ -1,6 +1,6 @@
 # Gemini Decisions Bridge extension for OpenChamber
 
-Runs a local HTTP bridge on `127.0.0.1:4006` that connects OpenChamber, OpenCode, and `decision-ui` to Google's Gemini Decisions API (`gemini-decision-1`) using your Google OAuth credentials or a Gemini API key.
+Runs a local HTTP bridge on `127.0.0.1:4006` that connects OpenChamber, OpenCode, and `decision-ui` to Google's Gemini Decisions API (`gemini-decision-2`) using your Google OAuth credentials or a Gemini API key.
 
 ## Setup
 
@@ -32,7 +32,7 @@ By default the bridge looks for an existing Google OAuth token in `~/.local/shar
 #### Optional bridge settings
 
 - `BRIDGE_PORT` or `GEMINI_DECISIONS_PROXY_PORT` (config: `proxyPort`, default `4006`)
-- `GEMINI_DECISIONS_MODEL` (config: `defaultModel`, default `gemini-decision-1`)
+- `GEMINI_DECISIONS_MODEL` (config: `defaultModel`, default `gemini-decision-2`)
 - `GEMINI_DECISIONS_UPSTREAM_URL` (config: `upstreamBaseUrl`, default `https://generativelanguage.googleapis.com/v1beta`)
 
 Example `~/.config/openchamber/gemini-decisions-bridge.json` with OAuth:
@@ -55,8 +55,8 @@ Or with an API key:
 
 ### 3. Connect OpenChamber, OpenCode, or `decision-ui`
 
-- **OpenChamber Classification**: In **Settings → Providers → Classification providers → Custom endpoint**, set URL to `http://127.0.0.1:4006/v1/systemone` and Model to `gemini-decision-1`.
-- **OpenCode (`v2.2.7+`)**: Add a `gemini-decisions` provider to `~/.config/opencode/opencode.jsonc` with `baseURL: "http://127.0.0.1:4006/v1"`, `apiKey: "local"`, model `gemini-decision-1` (`type: "decision"`, `package: "@opencode/ai/providers/typesafe-ai/decisions"`), and allow `"gemini-decisions"` in policies. The **Connect** tab in the panel provides the exact JSON to copy.
+- **OpenChamber Classification**: In **Settings → Providers → Classification providers → Custom endpoint**, set URL to `http://127.0.0.1:4006/v1/systemone` and Model to `gemini-decision-2`.
+- **OpenCode (`v2.2.7+`)**: Add a `gemini-decisions` provider to `~/.config/opencode/opencode.jsonc` with `baseURL: "http://127.0.0.1:4006/v1"`, `apiKey: "local"`, model `gemini-decision-2` (`type: "decision"`, `package: "@opencode/ai/providers/typesafe-ai/decisions"`), and allow `"gemini-decisions"` in policies. The **Connect** tab in the panel provides the exact JSON to copy.
 - **`decision-ui` extension**: Connects to `http://127.0.0.1:4006` automatically by default.
 - **Direct Google Decisions API**: Send `POST http://127.0.0.1:4006/v1beta/decisions` for direct passthrough with automatic OAuth or API key injection.
 
@@ -74,7 +74,7 @@ Or with an API key:
 The **Gemini Decisions** section in Work Status shows:
 
 - **Bridge** (`:4006` and auth badge)
-- **Model** (`gemini-decision-1`)
+- **Model** (`gemini-decision-2`)
 - **Decisions** (ok/error counts)
 - **Latency** sparkline and average milliseconds (after 2+ requests)
 - Auth source, proactive OAuth/credential warnings, latest decision summary or error, and a **Test** button

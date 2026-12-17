@@ -230,7 +230,7 @@ let draftOauthClientSecret = '';
 let draftProjectId = '';
 let draftOauthTokenPath = '';
 let draftApiKey = '';
-let draftDefaultModel = 'gemini-decision-1';
+let draftDefaultModel = 'gemini-decision-2';
 let draftUpstreamBaseUrl = 'https://generativelanguage.googleapis.com/v1beta';
 let configFieldErrors: { oauthClientId?: string; apiKey?: string; upstreamBaseUrl?: string } = {};
 let configStatusMessage: { text: string; tone: 'neutral' | 'success' | 'error' } | null = null;
@@ -286,7 +286,7 @@ function syncConfigDraftFromSnapshot(force = false): void {
     draftProjectId = snapshot.config?.projectId ?? snapshot.auth.projectId ?? '';
     draftOauthTokenPath = snapshot.config?.oauthTokenPath ?? '';
     draftApiKey = '';
-    draftDefaultModel = snapshot.defaultModel || 'gemini-decision-1';
+    draftDefaultModel = snapshot.defaultModel || 'gemini-decision-2';
     draftUpstreamBaseUrl = snapshot.upstreamBaseUrl || 'https://generativelanguage.googleapis.com/v1beta';
   }
 }
@@ -349,7 +349,7 @@ async function runProbe(): Promise<void> {
     if (res.status >= 200 && res.status < 300 && parsed.ok) {
       await host.toast({
         kind: 'success',
-        message: `${snapshot?.defaultModel ?? 'gemini-decision-1'} responded in ${parsed.durationMs ?? 0}ms`,
+        message: `${snapshot?.defaultModel ?? 'gemini-decision-2'} responded in ${parsed.durationMs ?? 0}ms`,
       });
     } else {
       await host.toast({
@@ -407,7 +407,7 @@ async function saveBridgeConfig(runProbeAfterSave: boolean): Promise<void> {
 
   const trimmedModel = draftDefaultModel.trim();
   if (trimmedModel.length === 0) {
-    if (snapshot && snapshot.defaultModel !== 'gemini-decision-1') {
+    if (snapshot && snapshot.defaultModel !== 'gemini-decision-2') {
       updates.defaultModel = null;
     }
   } else if (!snapshot || trimmedModel !== snapshot.defaultModel) {
@@ -1043,7 +1043,7 @@ function renderStatusTab(container: HTMLElement): void {
 
 function renderSetupTab(container: HTMLElement): void {
   const port = snapshot?.proxyPort ?? 4006;
-  const model = snapshot?.defaultModel ?? 'gemini-decision-1';
+  const model = snapshot?.defaultModel ?? 'gemini-decision-2';
   const systemOneUrl = `http://127.0.0.1:${port}/v1/systemone`;
   const googleUrl = `http://127.0.0.1:${port}/v1beta/decisions`;
 
@@ -1284,7 +1284,7 @@ function renderSetupTab(container: HTMLElement): void {
     label: 'Default Model',
     value: draftDefaultModel,
     mono: true,
-    placeholder: 'gemini-decision-1',
+    placeholder: 'gemini-decision-2',
     onChange: (val) => {
       draftDefaultModel = val;
       configFormDirty = true;
@@ -1376,7 +1376,7 @@ function renderSetupTab(container: HTMLElement): void {
           },
           models: {
             [model]: {
-              name: 'Gemini Decision 1 (OAuth)',
+              name: 'Gemini Decision 2 (OAuth)',
               modelID: model,
               type: 'decision',
               package: '@opencode/ai/providers/typesafe-ai/decisions',

@@ -202,14 +202,14 @@ describe('gemini-decisions-bridge behavioral e2e suite', () => {
 
     expect(res.status).toBe(200);
     const data = (await res.json()) as Record<string, unknown>;
-    expect(data.model).toBe('gemini-decision-1');
+    expect(data.model).toBe('gemini-decision-2');
     expect((data.answers as Record<string, Record<string, unknown>>).review_ready?.noul).toBe(0.94);
 
     expect(recordedUpstream.length).toBe(1);
     const upstreamReq = recordedUpstream[0]!;
     expect(upstreamReq.headers.authorization).toBe('Bearer ya29.initial-token');
     expect(upstreamReq.headers['x-goog-user-project']).toBe('test-gcp-project');
-    expect(upstreamReq.body?.model).toBe('gemini-decision-1');
+    expect(upstreamReq.body?.model).toBe('gemini-decision-2');
 
     const sentQuestions = upstreamReq.body?.questions as Record<string, Record<string, unknown>>;
     expect(sentQuestions.review_ready?.instructions).toBe('Turn context header.\n\nDid the agent edit code in this turn?');
@@ -261,7 +261,7 @@ describe('gemini-decisions-bridge behavioral e2e suite', () => {
       answers: Record<string, Record<string, unknown>>;
       usage: { input_tokens: number; output_tokens: number; cost: number };
     };
-    expect(body.model).toBe('gemini-decision-1');
+    expect(body.model).toBe('gemini-decision-2');
     expect(body.answers.route?.choice).toBe('billing');
     expect(body.answers.severity?.score).toBe(1.15);
     expect(body.usage.input_tokens).toBe(120);
@@ -307,7 +307,7 @@ describe('gemini-decisions-bridge behavioral e2e suite', () => {
         'x-goog-api-key': 'DUMMY_KEY',
       },
       body: JSON.stringify({
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         input: 'Cracked screen on arrival.',
         questions: {
           damaged: {

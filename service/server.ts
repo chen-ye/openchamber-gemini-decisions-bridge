@@ -464,7 +464,7 @@ export async function createBridgeServers(options: BridgeServersOptions = {}): P
         : !metrics.healthy || auth.warning?.severity === 'warning'
           ? 'warning'
           : 'success';
-    const modelLabel = currentConfig.defaultModel.slice(0, 200) || 'gemini-decision-1';
+    const modelLabel = currentConfig.defaultModel.slice(0, 200) || 'gemini-decision-2';
     const requestSummary =
       metrics.requests === 0
         ? '0 processed'
